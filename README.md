@@ -47,7 +47,7 @@ npm run dev               # abra http://financeos.localhost:5173
 
 No Authik local, cadastre a aplicação `financeos` com URL de autenticação `http://auth.financeos.localhost:4000` e URL do produto `http://financeos.localhost:5173` (veja `authik/docs/sdk.md`).
 
-Testes: `npm test` dentro de `api/` (11 testes: login, versões, formato, CORS, contas excluídas) e de `web/` (17 testes: totais por forma de pagamento, migração dos dados antigos, contas do mês, situação, CDI, preparo do mês, mescla entre aparelhos, categorias). `npm run build` em `web/` confere os tipos e gera o site.
+Testes: `npm test` dentro de `api/` (26 testes: login, versões, formato, CORS, chaves de integração, leitura da integração, contas excluídas) e de `web/` (25 testes: totais por forma de pagamento, migração dos dados antigos, contas do mês, situação, CDI, preparo do mês, mescla entre aparelhos, categorias). `npm run build` em `web/` confere os tipos e gera o site.
 
 ## Publicar (passo a passo)
 
@@ -130,4 +130,101 @@ Caminho alternativo: se o navegador que você usava ainda tem a cópia local da 
 | PUT | `/api/state` | Salva `{ data, version }`. Responde `409` com a versão atual se outro aparelho salvou antes |
 | DELETE | `/api/state` | Apaga todos os dados da conta (a conta no Authik continua) |
 
-Todas as rotas `/api` exigem `Authorization: Bearer <token do Authik>`.
+| GET | `/api/history` e `/api/history/:id` | Versões anteriores dos dados (30 dias) |
+| GET | `/api/keys` | Lista as chaves de integração (sem o segredo) |
+| POST | `/api/keys` | Cria uma chave `{ name }`. A resposta traz `key`, o texto da chave, **uma única vez** |
+| DELETE | `/api/keys/:id` | Revoga uma chave |
+| GET | `/integracao/contas?mes=AAAA-MM` | Contas a pagar do mês, só leitura, com chave de integração (veja abaixo) |
+
+Todas as rotas `/api` exigem `Authorization: Bearer <token do Authik>`. As rotas `/integracao` exigem `Authorization: Bearer <chave de integração>`.
+
+## Integração com o Jota (leitura das contas a pagar)
+
+O Jota (assistente de voz, outro projeto) precisa saber quais contas vencem para avisar no briefing do dia. Ele não tem como fazer login como uma pessoa, então usa uma **chave de integração**: um texto longo e aleatório que você cria no site e cola nas configurações do Jota.
+
+### O que a chave permite
+
+- **Só ler** as contas a pagar (despesas) de um mês e os totais. Nada de rendas, saldo ou investimentos.
+- **Não altera nada**: não marca como paga, não edita, não apaga. As rotas de integração só aceitam leitura (`GET`); qualquer outra coisa responde `405`.
+- Não serve para entrar no site nem para as rotas `/api`.
+- Não funciona a partir de um navegador (página de internet): é só para programas.
+- Vale até você **revogar**. Revogada, para de funcionar na hora.
+
+O FinanceOS **não guarda a chave**, só uma "impressão digital" dela (hash SHA-256). Por isso ela aparece uma única vez, e nem olhando o banco dá para recuperá-la. Quem tiver a chave consegue ler suas contas a pagar: trate como uma senha.
+
+### Criar a chave (passo a passo)
+
+1. Abra o FinanceOS e entre na sua conta.
+2. Vá em **Configurações → Integrações** e clique em **Criar chave**.
+3. Dê um nome para lembrar onde ela é usada (ex.: `Jota`) e confirme.
+4. A chave aparece na tela (começa com `fos_`). Clique em **Copiar**. **Ela não será mostrada de novo.**
+5. Cole a chave nas configurações do Jota.
+
+Perdeu a chave ou desconfia que alguém viu? Em **Configurações → Integrações**, clique em **Revogar** na chave e crie outra. A lista mostra quando cada chave foi usada pela última vez. Limite: 10 chaves ativas por conta.
+
+### Como o programa lê as contas
+
+```
+GET https://financeos-api-production.up.railway.app/integracao/contas?mes=2026-11
+Authorization: Bearer fos_...
+```
+
+`mes` é opcional: sem ele, vale o mês atual no horário de Brasília. Resposta:
+
+```json
+{
+  "mes": "2026-11",
+  "atualizadoEm": "2026-11-29T21:43:35.798Z",
+  "contas": [
+    {
+      "id": "a",
+      "nome": "Aluguel",
+      "valorPrevisto": 1500,
+      "valorPago": 1520.5,
+      "paga": true,
+      "agendada": false,
+      "diaVencimento": 5,
+      "vencimento": "2026-11-05",
+      "formaPagamento": "boleto",
+      "categoria": "moradia",
+      "parcela": null
+    },
+    {
+      "id": "c",
+      "nome": "Notebook",
+      "valorPrevisto": 400,
+      "valorPago": 0,
+      "paga": false,
+      "agendada": false,
+      "diaVencimento": 31,
+      "vencimento": "2026-11-30",
+      "formaPagamento": "cartao",
+      "categoria": "trabalho",
+      "parcela": { "numero": 3, "total": 10, "grupo": "g1" }
+    }
+  ],
+  "totais": { "previsto": 1920.5, "pago": 1520.5, "agendado": 0, "faltaPagar": 400 }
+}
+```
+
+| Campo | Tipo | O que é |
+| --- | --- | --- |
+| `mes` | texto `AAAA-MM` | O mês da resposta |
+| `atualizadoEm` | data ISO ou `null` | Última vez que os dados da conta foram salvos (`null` = conta sem dados) |
+| `contas[].id` | texto | Identificador da despesa dentro do mês |
+| `contas[].nome` | texto | Nome da conta |
+| `contas[].valorPrevisto` | número (reais) | Valor previsto |
+| `contas[].valorPago` | número (reais) | Valor efetivamente pago; `0` enquanto não foi paga |
+| `contas[].paga` | `true`/`false` | Já foi paga |
+| `contas[].agendada` | `true`/`false` | Pagamento agendado no banco (e ainda não paga) |
+| `contas[].diaVencimento` | número de 1 a 31 ou `null` | Dia do vencimento como foi cadastrado (`null` = sem dia) |
+| `contas[].vencimento` | texto `AAAA-MM-DD` ou `null` | Data do vencimento neste mês ("dia 31" num mês de 30 dias vira dia 30) |
+| `contas[].formaPagamento` | `"boleto"`, `"cartao"`, `"pix"` ou `null` | Forma de pagamento |
+| `contas[].categoria` | texto ou `null` | Id da categoria (`moradia`, `contas`, `mercado`…; lista em `web/src/model/categorias.ts`) |
+| `contas[].parcela` | objeto ou `null` | Compra parcelada: parcela `numero` de `total`; `grupo` liga as parcelas da mesma compra |
+| `totais.previsto` | número | Total das despesas do mês (para as pagas, conta o valor pago) |
+| `totais.pago` | número | Soma do que já foi pago |
+| `totais.agendado` | número | Soma das agendadas ainda não pagas |
+| `totais.faltaPagar` | número | `previsto − pago − agendado` (o mesmo "A pagar" da Visão geral) |
+
+As contas vêm ordenadas pelo dia do vencimento (as sem dia, no fim). Um mês sem lançamentos responde `contas: []` e totais zerados. Erros: `401` chave errada ou revogada, `400` mês inválido, `405` tentativa de escrita, `429` pedidos demais (limite de 60 por minuto; o cabeçalho `Retry-After` diz quanto esperar).

@@ -1,5 +1,5 @@
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { ConflictError, deleteState, listHistory, loadHistory, loadState, OfflineError, saveState, type Token, UnauthorizedError, type Versao } from './api.ts';
+import { type Chave, ConflictError, createKey, deleteState, listHistory, listKeys, loadHistory, loadState, OfflineError, revokeKey, saveState, type Token, UnauthorizedError, type Versao } from './api.ts';
 import { merge3 } from './model/merge.ts';
 import { isEmptyMonth, migrate } from './model/migrate.ts';
 import type { Estado } from './model/types.ts';
@@ -23,6 +23,12 @@ interface DataContextValue {
   versoes: () => Promise<Versao[]>;
   /** Volta para uma versão anterior. Devolve o estado de antes (para desfazer). */
   restaurar: (id: number) => Promise<Estado>;
+  /** Chaves de integração (leitura das contas por um programa de confiança, como o Jota). */
+  chaves: {
+    listar: () => Promise<Chave[]>;
+    criar: (nome: string) => Promise<Chave & { key: string }>;
+    revogar: (id: number) => Promise<void>;
+  };
   /** Apaga todos os dados da conta no servidor. */
   wipe: () => Promise<void>;
   /** Dados da versão antiga guardados neste navegador (só quando a conta ainda está vazia). */
@@ -249,6 +255,15 @@ export function DataProvider(props: {
     [token, replace],
   );
 
+  const chaves = useMemo(
+    () => ({
+      listar: () => listKeys(token),
+      criar: (nome: string) => createKey(token, nome),
+      revogar: (id: number) => revokeKey(token, id),
+    }),
+    [token],
+  );
+
   const importarLegado = useCallback(() => {
     const antigo = legacyData();
     if (antigo) replace(migrate(antigo));
@@ -262,8 +277,8 @@ export function DataProvider(props: {
   }, []);
 
   const value = useMemo(
-    () => ({ estado, sync, update, replace, versoes, restaurar, wipe, legado, importarLegado, descartarLegado }),
-    [estado, sync, update, replace, versoes, restaurar, wipe, legado, importarLegado, descartarLegado],
+    () => ({ estado, sync, update, replace, versoes, restaurar, chaves, wipe, legado, importarLegado, descartarLegado }),
+    [estado, sync, update, replace, versoes, restaurar, chaves, wipe, legado, importarLegado, descartarLegado],
   );
 
   return <DataContext.Provider value={value}>{props.children(load, () => setAttempt((n) => n + 1))}</DataContext.Provider>;

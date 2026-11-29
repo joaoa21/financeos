@@ -1,5 +1,6 @@
 import express from 'express';
 import { bearerToken } from './auth.js';
+import { contasDoMes, currentMonth, hashOfBearer, isMonthKey, MAX_KEY_NAME, MAX_KEYS, newIntegrationKey } from './integration.js';
 import { invalidState } from './validate.js';
 
 // Rotas da API. Recebe as peças prontas (banco, verificador de login, endereços
@@ -12,9 +13,10 @@ import { invalidState } from './validate.js';
  *   origins: string[],
  *   trustProxy?: boolean,
  *   log?: { error: (...args: unknown[]) => void },
+ *   now?: () => Date,
  * }} options
  */
-export function createApp({ store, verify, origins, trustProxy = false, log = console }) {
+export function createApp({ store, verify, origins, trustProxy = false, log = console, now = () => new Date() }) {
   const app = express();
   app.disable('x-powered-by');
   // No Railway a API fica atrás de um proxy: o IP verdadeiro vem em X-Forwarded-For.
@@ -32,6 +34,33 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
     next();
   });
 
+  // Integração (o assistente Jota): leitura das contas a pagar com uma chave criada nas
+  // Configurações do site. Fica ANTES do CORS de propósito: é para programas, não para
+  // páginas. Pedido vindo de um navegador (com "Origin") é recusado e nenhum cabeçalho
+  // de CORS é enviado. Só aceita GET: nenhuma rota daqui altera dados.
+  app.use('/integracao', rateLimit({ max: 60, windowMs: 60_000 }));
+  app.use('/integracao', async (req, res, next) => {
+    if (req.get('origin')) return res.status(403).json({ error: 'A integração não pode ser chamada pelo navegador.' });
+    if (req.method !== 'GET') {
+      res.set('Allow', 'GET');
+      return res.status(405).json({ error: 'A integração é só de leitura.' });
+    }
+    const hash = hashOfBearer(bearerToken(req.get('authorization')));
+    const userId = hash ? await store.useKey(hash) : null;
+    if (!userId) return res.status(401).json({ error: 'Chave de integração inválida ou revogada.' });
+    req.userId = userId;
+    next();
+  });
+
+  app.get('/integracao/contas', async (req, res) => {
+    const mes = req.query.mes === undefined ? currentMonth(now()) : req.query.mes;
+    if (!isMonthKey(mes)) return res.status(400).json({ error: 'Parâmetro "mes" inválido: use AAAA-MM (ex.: 2026-11).' });
+    const row = await store.get(req.userId);
+    res.json({ mes, atualizadoEm: row?.updatedAt ?? null, ...contasDoMes(row?.data, mes) });
+  });
+
+  app.use('/integracao', (req, res) => res.status(404).json({ error: 'Rota não encontrada' }));
+
   // CORS: só o site do FinanceOS (FRONTEND_ORIGINS) pode chamar a API pelo navegador.
   const allowed = new Set(origins);
   app.use((req, res, next) => {
@@ -41,7 +70,7 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
       res.set({ 'Access-Control-Allow-Origin': origin, Vary: 'Origin' });
       if (req.method === 'OPTIONS') {
         res.set({
-          'Access-Control-Allow-Methods': 'GET, PUT, DELETE, OPTIONS',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': 'Authorization, Content-Type',
           'Access-Control-Max-Age': '600',
         });
@@ -98,6 +127,26 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
     const item = id === null ? null : await store.historyItem(req.userId, id);
     if (!item) return res.status(404).json({ error: 'Versão não encontrada' });
     res.json(item);
+  });
+
+  // Chaves de integração: o dono cria (a chave aparece só nesta resposta), lista e revoga.
+  app.get('/api/keys', async (req, res) => {
+    res.json({ keys: await store.listKeys(req.userId) });
+  });
+
+  app.post('/api/keys', async (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length > MAX_KEY_NAME) return res.status(400).json({ error: `Dê um nome à chave (até ${MAX_KEY_NAME} letras).` });
+    const { key, hash } = newIntegrationKey();
+    const created = await store.createKey(req.userId, name, hash, MAX_KEYS);
+    if (!created) return res.status(400).json({ error: `Limite de ${MAX_KEYS} chaves ativas. Revogue uma para criar outra.` });
+    res.status(201).json({ ...created, key });
+  });
+
+  app.delete('/api/keys/:id', async (req, res) => {
+    const id = /^\d{1,9}$/.test(req.params.id) ? Number(req.params.id) : null;
+    if (id === null || !(await store.revokeKey(req.userId, id))) return res.status(404).json({ error: 'Chave não encontrada' });
+    res.status(204).end();
   });
 
   // "Apagar todos os meus dados" (a conta no Authik continua existindo; fica uma cópia no histórico por 30 dias).
