@@ -47,7 +47,7 @@ npm run dev               # abra http://financeos.localhost:5173
 
 No Authik local, cadastre a aplicação `financeos` com URL de autenticação `http://auth.financeos.localhost:4000` e URL do produto `http://financeos.localhost:5173` (veja `authik/docs/sdk.md`).
 
-Testes: `npm test` dentro de `api/` (26 testes: login, versões, formato, CORS, chaves de integração, leitura da integração, contas excluídas) e de `web/` (25 testes: totais por forma de pagamento, migração dos dados antigos, contas do mês, situação, CDI, preparo do mês, mescla entre aparelhos, categorias). `npm run build` em `web/` confere os tipos e gera o site.
+Testes: `npm test` dentro de `api/` (31 testes: login, versões, formato, CORS, chaves de integração, leitura da integração, contas excluídas) e de `web/` (25 testes: totais por forma de pagamento, migração dos dados antigos, contas do mês, situação, CDI, preparo do mês, mescla entre aparelhos, categorias). `npm run build` em `web/` confere os tipos e gera o site.
 
 ## Publicar (passo a passo)
 
@@ -135,6 +135,7 @@ Caminho alternativo: se o navegador que você usava ainda tem a cópia local da 
 | POST | `/api/keys` | Cria uma chave `{ name }`. A resposta traz `key`, o texto da chave, **uma única vez** |
 | DELETE | `/api/keys/:id` | Revoga uma chave |
 | GET | `/integracao/contas?mes=AAAA-MM` | Contas a pagar do mês, só leitura, com chave de integração (veja abaixo) |
+| GET | `/integracao/mes?mes=AAAA-MM` | O mês inteiro (resumo, despesas, rendas, categorias com limites), só leitura, sem investimentos |
 
 Todas as rotas `/api` exigem `Authorization: Bearer <token do Authik>`. As rotas `/integracao` exigem `Authorization: Bearer <chave de integração>`.
 
@@ -227,4 +228,99 @@ Authorization: Bearer fos_...
 | `totais.agendado` | número | Soma das agendadas ainda não pagas |
 | `totais.faltaPagar` | número | `previsto − pago − agendado` (o mesmo "A pagar" da Visão geral) |
 
-As contas vêm ordenadas pelo dia do vencimento (as sem dia, no fim). Um mês sem lançamentos responde `contas: []` e totais zerados. Erros: `401` chave errada ou revogada, `400` mês inválido, `405` tentativa de escrita, `429` pedidos demais (limite de 60 por minuto; o cabeçalho `Retry-After` diz quanto esperar).
+### O mês inteiro (`/integracao/mes`)
+
+Para o Jota mostrar a "Visão geral" e os "Lançamentos", há um segundo endereço, com a mesma chave e as mesmas regras (só leitura, `mes` opcional):
+
+```
+GET https://financeos-api-production.up.railway.app/integracao/mes?mes=2026-11
+Authorization: Bearer fos_...
+```
+
+Ele devolve o resumo do mês, as despesas, as rendas e os gastos por categoria com os limites. **Investimentos ficam de fora**: nenhuma lista, carteira ou rendimento é devolvido. Os aportes que saem da conta só entram na conta de `naConta` e `sobraPrevista`, para os números baterem com a Visão geral do site.
+
+```json
+{
+  "mes": "2026-11",
+  "atualizadoEm": "2026-11-29T21:43:35.798Z",
+  "preparado": true,
+  "resumo": {
+    "saldoInicial": 1000,
+    "naConta": 3979.5,
+    "sobraPrevista": 3679.5,
+    "economia": 0.5299,
+    "rendaPrevista": 6000,
+    "rendaRecebida": 5000,
+    "aReceber": 1000,
+    "despesaPrevista": 2820.5,
+    "despesaPaga": 1520.5,
+    "agendado": 200,
+    "aPagar": 1100
+  },
+  "despesas": [
+    {
+      "id": "d",
+      "nome": "Notebook",
+      "valorPrevisto": 400,
+      "valorPago": 0,
+      "paga": false,
+      "agendada": false,
+      "diaVencimento": 31,
+      "vencimento": "2026-11-30",
+      "formaPagamento": "cartao",
+      "categoria": "trabalho",
+      "parcela": { "numero": 3, "total": 10, "grupo": "g1" },
+      "tipo": "fixo",
+      "situacao": "hoje"
+    }
+  ],
+  "rendas": [
+    {
+      "id": "r1",
+      "nome": "Salário",
+      "valorPrevisto": 5000,
+      "valorRecebido": 5000,
+      "recebida": true,
+      "diaRecebimento": 5,
+      "data": "2026-11-05",
+      "situacao": "pago"
+    }
+  ],
+  "categorias": [
+    { "id": "moradia", "nome": "Moradia", "total": 1520.5, "limite": 1600, "usado": 0.9503 },
+    { "id": "contas", "nome": "Contas da casa", "total": 200, "limite": null, "usado": null },
+    { "id": null, "nome": "Sem categoria", "total": 100, "limite": null, "usado": null },
+    { "id": "lazer", "nome": "Lazer e viagens", "total": 0, "limite": 300, "usado": 0 }
+  ]
+}
+```
+
+| Campo | Tipo | O que é |
+| --- | --- | --- |
+| `preparado` | `true`/`false` | `false` quando o mês ainda não existe nos dados: as listas vêm vazias e o resumo zerado |
+| `resumo.saldoInicial` | número | Saldo com que o mês começou |
+| `resumo.naConta` | número | O que deveria estar na conta agora (o "Na conta" da Visão geral) |
+| `resumo.sobraPrevista` | número | O que deve sobrar no fim do mês, se tudo acontecer como previsto |
+| `resumo.economia` | fração (4 casas) ou `null` | Parte da renda que não vira despesa (`0.5299` = 52,99%); `null` sem renda |
+| `resumo.rendaPrevista`, `rendaRecebida`, `aReceber` | número | Renda do mês, o que já entrou e o que falta entrar |
+| `resumo.despesaPrevista`, `despesaPaga`, `agendado`, `aPagar` | número | Os mesmos `previsto`, `pago`, `agendado` e `faltaPagar` de `/integracao/contas` |
+| `despesas[]` | lista | Cada item igual ao de `contas[]`, mais `tipo` e `situacao` |
+| `despesas[].tipo` | `"fixo"` ou `"esporadico"` | Tipo da despesa |
+| `despesas[].situacao` | `"pago"`, `"agendado"`, `"atrasado"`, `"hoje"` ou `"pendente"` | Situação vista de hoje, no horário de Brasília (a mesma regra do site) |
+| `rendas[].valorPrevisto` | número | Valor previsto |
+| `rendas[].valorRecebido` | número | Valor recebido; `0` enquanto não foi recebida |
+| `rendas[].recebida` | `true`/`false` | Já entrou |
+| `rendas[].diaRecebimento` | 1 a 31 ou `null` | Dia cadastrado |
+| `rendas[].data` | texto `AAAA-MM-DD` ou `null` | Data no mês (mesma regra do "dia 31") |
+| `rendas[].situacao` | os mesmos valores, menos `"agendado"` | `"pago"` quer dizer recebida |
+| `categorias[].id` | texto ou `null` | Id da categoria; `null` = despesas sem categoria |
+| `categorias[].nome` | texto | Nome legível (`"Sem categoria"` para `null`) |
+| `categorias[].total` | número | Gasto do mês na categoria (para as pagas, conta o valor pago) |
+| `categorias[].limite` | número ou `null` | Limite da categoria que vale no mês (os do mês ou, se ele não tiver, os do mês anterior mais recente que tenha) |
+| `categorias[].usado` | fração (4 casas) ou `null` | `total ÷ limite` (`1` = no limite, pode passar de 1); `null` sem limite |
+
+Despesas e rendas vêm ordenadas pelo dia (as sem dia, no fim); as categorias, do maior gasto para o menor. Uma categoria com limite e sem gasto aparece com `total: 0`. Todos os campos vêm sempre (os vazios como `null`).
+
+### Ordem e erros
+
+As contas vêm ordenadas pelo dia do vencimento (as sem dia, no fim). Um mês sem lançamentos responde `contas: []` e totais zerados. Erros (valem para os dois endereços): `401` chave errada ou revogada, `400` mês inválido, `405` tentativa de escrita, `429` pedidos demais (limite de 60 por minuto; o cabeçalho `Retry-After` diz quanto esperar).

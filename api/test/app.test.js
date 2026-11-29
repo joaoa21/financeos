@@ -377,6 +377,134 @@ describe('integração (leitura das contas)', () => {
   });
 });
 
+describe('integração (mês inteiro)', () => {
+  const vazio = { saldoInicial: 0, despesas: [], rendas: [], investimentos: [] };
+  const dados = {
+    '2026-09': { ...vazio, orcamentos: { moradia: 1600, mercado: 800, lazer: 300 } },
+    '2026-10': { ...vazio, despesas: [{ id: 'o', nome: 'Internet', planejado: 120, realizado: 0, pago: false, tipo: 'fixo', subtipo: 'boleto', data: 20, agendado: false, categoria: 'contas' }] },
+    '2026-11': {
+      saldoInicial: 1000,
+      despesas: [
+        { id: 'd', nome: 'Notebook', planejado: 400, realizado: 0, pago: false, tipo: 'fixo', subtipo: 'cartao', data: 31, agendado: false, categoria: 'trabalho', parcela: { n: 3, de: 10, grupo: 'g1' } },
+        { id: 'a', nome: 'Aluguel', planejado: 1500, realizado: 1520.5, pago: true, tipo: 'fixo', subtipo: 'boleto', data: 5, agendado: false, categoria: 'moradia' },
+        { id: 'e', nome: 'Presente', planejado: 100, realizado: 0, pago: false, tipo: 'esporadico', subtipo: null, data: null, agendado: false, categoria: null },
+        { id: 'b', nome: 'Luz', planejado: 200, realizado: 0, pago: false, tipo: 'fixo', subtipo: 'boleto', data: 10, agendado: true, categoria: 'contas' },
+        { id: 'c', nome: 'Feira', planejado: 600, realizado: 0, pago: false, tipo: 'esporadico', subtipo: 'pix', data: 15, agendado: false, categoria: 'mercado' },
+      ],
+      rendas: [
+        { id: 'r2', nome: 'Freela', planejado: 1000, realizado: 0, recebido: false, data: 31, autoReplicar: false },
+        { id: 'r1', nome: 'Salário', planejado: 5000, realizado: 5000, recebido: true, data: 5, autoReplicar: true },
+      ],
+      investimentos: [
+        {
+          id: 'i', nome: 'CDB Secreto', tipo: 'CDB', percentualCDI: 110, valorBase: { valor: 77777, data: '2026-11-01' },
+          aportes: [
+            { id: 'p1', valor: 300, data: '2026-11-06', origem: 'conta', status: 'feito' },
+            { id: 'p2', valor: 200, data: '2026-11-25', origem: 'conta', status: 'previsto' },
+            { id: 'p3', valor: 88888, data: '2026-11-02', origem: 'externo', status: 'feito' },
+          ],
+        },
+      ],
+    },
+    '2026-12': { ...vazio, orcamentos: {}, despesas: [{ id: 'z', nome: 'Aluguel', planejado: 1500, realizado: 0, pago: false, tipo: 'fixo', subtipo: 'boleto', data: 5, agendado: false, categoria: 'moradia' }] },
+  };
+  let chave;
+
+  before(async () => {
+    const token = await sign('dono-mes');
+    const salvo = await call('/api/state', { token, method: 'PUT', body: { data: dados, version: 0 } });
+    assert.equal(salvo.status, 200);
+    chave = (await call('/api/keys', { token, method: 'POST', body: { name: 'Jota' } })).body.key;
+  });
+
+  it('devolve resumo, despesas, rendas e categorias no formato combinado (hoje = 30/11 em Brasília)', async () => {
+    const res = await call('/integracao/mes', { token: chave });
+    assert.equal(res.status, 200);
+    assert.deepEqual(Object.keys(res.body), ['mes', 'atualizadoEm', 'preparado', 'resumo', 'despesas', 'rendas', 'categorias']);
+    assert.equal(res.body.mes, '2026-11');
+    assert.ok(res.body.atualizadoEm);
+    assert.equal(res.body.preparado, true);
+    assert.deepEqual(res.body.resumo, {
+      saldoInicial: 1000,
+      naConta: 3979.5, // 1000 + 5000 recebidos − 1520,50 pagos − 200 agendados − 300 de aporte feito
+      sobraPrevista: 3679.5, // 1000 + 6000 − 2820,50 − 500 de aportes da conta
+      economia: 0.5299,
+      rendaPrevista: 6000,
+      rendaRecebida: 5000,
+      aReceber: 1000,
+      despesaPrevista: 2820.5,
+      despesaPaga: 1520.5,
+      agendado: 200,
+      aPagar: 1100,
+    });
+    assert.deepEqual(res.body.despesas, [
+      { id: 'a', nome: 'Aluguel', valorPrevisto: 1500, valorPago: 1520.5, paga: true, agendada: false, diaVencimento: 5, vencimento: '2026-11-05', formaPagamento: 'boleto', categoria: 'moradia', parcela: null, tipo: 'fixo', situacao: 'pago' },
+      { id: 'b', nome: 'Luz', valorPrevisto: 200, valorPago: 0, paga: false, agendada: true, diaVencimento: 10, vencimento: '2026-11-10', formaPagamento: 'boleto', categoria: 'contas', parcela: null, tipo: 'fixo', situacao: 'agendado' },
+      { id: 'c', nome: 'Feira', valorPrevisto: 600, valorPago: 0, paga: false, agendada: false, diaVencimento: 15, vencimento: '2026-11-15', formaPagamento: 'pix', categoria: 'mercado', parcela: null, tipo: 'esporadico', situacao: 'atrasado' },
+      { id: 'd', nome: 'Notebook', valorPrevisto: 400, valorPago: 0, paga: false, agendada: false, diaVencimento: 31, vencimento: '2026-11-30', formaPagamento: 'cartao', categoria: 'trabalho', parcela: { numero: 3, total: 10, grupo: 'g1' }, tipo: 'fixo', situacao: 'hoje' },
+      { id: 'e', nome: 'Presente', valorPrevisto: 100, valorPago: 0, paga: false, agendada: false, diaVencimento: null, vencimento: null, formaPagamento: null, categoria: null, parcela: null, tipo: 'esporadico', situacao: 'pendente' },
+    ]);
+    assert.deepEqual(res.body.rendas, [
+      { id: 'r1', nome: 'Salário', valorPrevisto: 5000, valorRecebido: 5000, recebida: true, diaRecebimento: 5, data: '2026-11-05', situacao: 'pago' },
+      { id: 'r2', nome: 'Freela', valorPrevisto: 1000, valorRecebido: 0, recebida: false, diaRecebimento: 31, data: '2026-11-30', situacao: 'hoje' },
+    ]);
+    // Limites herdados de setembro (outubro e novembro não têm os seus).
+    assert.deepEqual(res.body.categorias, [
+      { id: 'moradia', nome: 'Moradia', total: 1520.5, limite: 1600, usado: 0.9503 },
+      { id: 'mercado', nome: 'Mercado', total: 600, limite: 800, usado: 0.75 },
+      { id: 'trabalho', nome: 'Ferramentas de trabalho', total: 400, limite: null, usado: null },
+      { id: 'contas', nome: 'Contas da casa', total: 200, limite: null, usado: null },
+      { id: null, nome: 'Sem categoria', total: 100, limite: null, usado: null },
+      { id: 'lazer', nome: 'Lazer e viagens', total: 0, limite: 300, usado: 0 },
+    ]);
+  });
+
+  it('não devolve nenhum dado de investimento', async () => {
+    const res = await call('/integracao/mes?mes=2026-11', { token: chave });
+    const texto = JSON.stringify(res.body).toLowerCase();
+    for (const proibido of ['invest', 'aporte', 'carteira', 'rendimento', 'cdb', 'cdi', '77777', '88888']) {
+      assert.ok(!texto.includes(proibido), proibido);
+    }
+  });
+
+  it('mês passado fica atrasado, mês futuro fica pendente, e "{}" encerra os limites herdados', async () => {
+    const outubro = await call('/integracao/mes?mes=2026-10', { token: chave });
+    assert.equal(outubro.body.despesas[0].situacao, 'atrasado');
+    assert.deepEqual(outubro.body.categorias.find((c) => c.id === 'moradia'), { id: 'moradia', nome: 'Moradia', total: 0, limite: 1600, usado: 0 });
+    const dezembro = await call('/integracao/mes?mes=2026-12', { token: chave });
+    assert.equal(dezembro.body.despesas[0].situacao, 'pendente');
+    assert.deepEqual(dezembro.body.categorias, [{ id: 'moradia', nome: 'Moradia', total: 1500, limite: null, usado: null }]);
+  });
+
+  it('mês que não existe nos dados vem como não preparado, vazio e zerado', async () => {
+    const res = await call('/integracao/mes?mes=2027-03', { token: chave });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.preparado, false);
+    assert.deepEqual(res.body.despesas, []);
+    assert.deepEqual(res.body.rendas, []);
+    assert.deepEqual(res.body.categorias, []);
+    assert.deepEqual(res.body.resumo, {
+      saldoInicial: 0, naConta: 0, sobraPrevista: 0, economia: null,
+      rendaPrevista: 0, rendaRecebida: 0, aReceber: 0,
+      despesaPrevista: 0, despesaPaga: 0, agendado: 0, aPagar: 0,
+    });
+    assert.equal((await call('/integracao/mes?mes=2026-13', { token: chave })).status, 400);
+  });
+
+  it('exige a chave e não aceita escrita; /integracao/contas continua com o mesmo formato', async () => {
+    assert.equal((await call('/integracao/mes')).status, 401);
+    assert.equal((await call('/integracao/mes', { token: `fos_${'B'.repeat(43)}` })).status, 401);
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      const res = await call('/integracao/mes', { token: chave, method, body: method === 'DELETE' ? undefined : { pago: true } });
+      assert.equal(res.status, 405, method);
+    }
+    const contas = await call('/integracao/contas?mes=2026-11', { token: chave });
+    assert.deepEqual(Object.keys(contas.body), ['mes', 'atualizadoEm', 'contas', 'totais']);
+    assert.deepEqual(Object.keys(contas.body.contas[0]), ['id', 'nome', 'valorPrevisto', 'valorPago', 'paga', 'agendada', 'diaVencimento', 'vencimento', 'formaPagamento', 'categoria', 'parcela']);
+    assert.deepEqual(contas.body.totais, { previsto: 2820.5, pago: 1520.5, agendado: 200, faltaPagar: 1100 });
+  });
+});
+
 describe('contas excluídas no Authik', () => {
   it('percorre as páginas e apaga só quem tinha dados', async () => {
     const memory = memoryStore();
