@@ -1,6 +1,6 @@
 import express from 'express';
 import { bearerToken } from './auth.js';
-import { contasDoMes, currentMonth, hashOfBearer, isMonthKey, MAX_KEY_NAME, MAX_KEYS, mesCompleto, newIntegrationKey } from './integration.js';
+import { contasDoMes, currentMonth, escrever, hashOfBearer, IntegrationError, isMonthKey, listaCategorias, MAX_KEY_NAME, MAX_KEYS, mesCompleto, newIntegrationKey } from './integration.js';
 import { invalidState } from './validate.js';
 
 // Rotas da API. Recebe as peças prontas (banco, verificador de login, endereços
@@ -34,22 +34,31 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
     next();
   });
 
-  // Integração (o assistente Jota): leitura das contas a pagar com uma chave criada nas
+  // Integração (o assistente Jota): um programa do dono usa uma chave criada nas
   // Configurações do site. Fica ANTES do CORS de propósito: é para programas, não para
   // páginas. Pedido vindo de um navegador (com "Origin") é recusado e nenhum cabeçalho
-  // de CORS é enviado. Só aceita GET: nenhuma rota daqui altera dados.
+  // de CORS é enviado. Toda chave lê; só escreve (lançar e alterar despesas e rendas) a
+  // chave em que o dono ligou essa permissão.
+  const somenteLeitura = (req) => req.method === 'GET' || req.method === 'HEAD';
   app.use('/integracao', rateLimit({ max: 60, windowMs: 60_000 }));
   app.use('/integracao', async (req, res, next) => {
     if (req.get('origin')) return res.status(403).json({ error: 'A integração não pode ser chamada pelo navegador.' });
-    if (req.method !== 'GET') {
-      res.set('Allow', 'GET');
-      return res.status(405).json({ error: 'A integração é só de leitura.' });
-    }
     const hash = hashOfBearer(bearerToken(req.get('authorization')));
-    const userId = hash ? await store.useKey(hash) : null;
-    if (!userId) return res.status(401).json({ error: 'Chave de integração inválida ou revogada.' });
-    req.userId = userId;
+    const key = hash ? await store.useKey(hash) : null;
+    if (!key) return res.status(401).json({ error: 'Chave de integração inválida ou revogada.' });
+    if (!somenteLeitura(req) && !key.canWrite) {
+      return res.status(403).json({ error: 'Esta chave é só de leitura. Para lançar e alterar, ligue a permissão em Configurações → Integrações no FinanceOS.' });
+    }
+    req.userId = key.userId;
     next();
+  });
+  app.use('/integracao', express.json({ limit: '10kb' }));
+
+  // Endereços só de leitura: qualquer outro método responde 405, mesmo com permissão de escrita.
+  app.all(['/integracao/contas', '/integracao/mes', '/integracao/categorias'], (req, res, next) => {
+    if (somenteLeitura(req)) return next();
+    res.set('Allow', 'GET');
+    res.status(405).json({ error: 'Este endereço é só de leitura.' });
   });
 
   app.get('/integracao/contas', async (req, res) => {
@@ -67,6 +76,40 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
     res.json({ mes, atualizadoEm: row?.updatedAt ?? null, ...mesCompleto(row?.data, mes, now()) });
   });
 
+  app.get('/integracao/categorias', (req, res) => res.json({ categorias: listaCategorias() }));
+
+  // Escrita: uma despesa ou uma renda por pedido, aplicada sobre os dados mais recentes
+  // da conta (store.mutate). Nada além de despesas e rendas do mês é tocado.
+  const escrita = (kind, action) => async (req, res) => {
+    const body = req.body ?? {};
+    if (typeof body !== 'object' || Array.isArray(body)) return res.status(400).json({ error: 'O corpo deve ser um objeto JSON.' });
+    const { mes: mesDoCorpo, ...campos } = body;
+    const mes = mesDoCorpo ?? req.query.mes ?? currentMonth(now());
+    if (!isMonthKey(mes)) return res.status(400).json({ error: 'Campo "mes" inválido: use AAAA-MM (ex.: 2026-11).' });
+    try {
+      const saved = await store.mutate(
+        req.userId,
+        (data) => {
+          const next = escrever(data, { kind, action, mes, id: req.params.id, body: campos }, now());
+          const problem = invalidState(next.data);
+          if (problem) throw new IntegrationError(400, `Não foi possível gravar: ${problem}`);
+          return next;
+        },
+        // Apagar sempre deixa uma cópia em "Versões anteriores".
+        action === 'apagar',
+      );
+      res.status(action === 'criar' ? 201 : 200).json(saved.result);
+    } catch (err) {
+      if (err instanceof IntegrationError) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+  };
+  for (const [kind, path] of [['despesa', '/integracao/despesas'], ['renda', '/integracao/rendas']]) {
+    app.post(path, escrita(kind, 'criar'));
+    app.patch(`${path}/:id`, escrita(kind, 'alterar'));
+    app.delete(`${path}/:id`, escrita(kind, 'apagar'));
+  }
+
   app.use('/integracao', (req, res) => res.status(404).json({ error: 'Rota não encontrada' }));
 
   // CORS: só o site do FinanceOS (FRONTEND_ORIGINS) pode chamar a API pelo navegador.
@@ -78,7 +121,7 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
       res.set({ 'Access-Control-Allow-Origin': origin, Vary: 'Origin' });
       if (req.method === 'OPTIONS') {
         res.set({
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': 'Authorization, Content-Type',
           'Access-Control-Max-Age': '600',
         });
@@ -137,7 +180,8 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
     res.json(item);
   });
 
-  // Chaves de integração: o dono cria (a chave aparece só nesta resposta), lista e revoga.
+  // Chaves de integração: o dono cria (a chave aparece só nesta resposta), lista, revoga
+  // e decide, chave a chave, se ela pode lançar e alterar (`podeEscrever`, desligado por padrão).
   app.get('/api/keys', async (req, res) => {
     res.json({ keys: await store.listKeys(req.userId) });
   });
@@ -145,10 +189,21 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
   app.post('/api/keys', async (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > MAX_KEY_NAME) return res.status(400).json({ error: `Dê um nome à chave (até ${MAX_KEY_NAME} letras).` });
+    const podeEscrever = req.body?.podeEscrever ?? false;
+    if (typeof podeEscrever !== 'boolean') return res.status(400).json({ error: 'Campo "podeEscrever" inválido: use true ou false.' });
     const { key, hash } = newIntegrationKey();
-    const created = await store.createKey(req.userId, name, hash, MAX_KEYS);
+    const created = await store.createKey(req.userId, name, hash, MAX_KEYS, podeEscrever);
     if (!created) return res.status(400).json({ error: `Limite de ${MAX_KEYS} chaves ativas. Revogue uma para criar outra.` });
     res.status(201).json({ ...created, key });
+  });
+
+  app.patch('/api/keys/:id', async (req, res) => {
+    const id = /^\d{1,9}$/.test(req.params.id) ? Number(req.params.id) : null;
+    const podeEscrever = req.body?.podeEscrever;
+    if (typeof podeEscrever !== 'boolean') return res.status(400).json({ error: 'Campo "podeEscrever" inválido: use true ou false.' });
+    const updated = id === null ? null : await store.setKeyWrite(req.userId, id, podeEscrever);
+    if (!updated) return res.status(404).json({ error: 'Chave não encontrada' });
+    res.json(updated);
   });
 
   app.delete('/api/keys/:id', async (req, res) => {

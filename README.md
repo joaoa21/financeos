@@ -47,7 +47,7 @@ npm run dev               # abra http://financeos.localhost:5173
 
 No Authik local, cadastre a aplicação `financeos` com URL de autenticação `http://auth.financeos.localhost:4000` e URL do produto `http://financeos.localhost:5173` (veja `authik/docs/sdk.md`).
 
-Testes: `npm test` dentro de `api/` (31 testes: login, versões, formato, CORS, chaves de integração, leitura da integração, contas excluídas) e de `web/` (25 testes: totais por forma de pagamento, migração dos dados antigos, contas do mês, situação, CDI, preparo do mês, mescla entre aparelhos, categorias). `npm run build` em `web/` confere os tipos e gera o site.
+Testes: `npm test` dentro de `api/` (52 testes: login, versões, formato, CORS, chaves de integração, leitura e escrita da integração, contas excluídas) e de `web/` (25 testes: totais por forma de pagamento, migração dos dados antigos, contas do mês, situação, CDI, preparo do mês, mescla entre aparelhos, categorias). `npm run build` em `web/` confere os tipos e gera o site.
 
 ## Publicar (passo a passo)
 
@@ -129,39 +129,44 @@ Caminho alternativo: se o navegador que você usava ainda tem a cópia local da 
 | GET | `/api/state` | Dados da conta: `{ data, version, updatedAt }` (`version: 0` = conta nova) |
 | PUT | `/api/state` | Salva `{ data, version }`. Responde `409` com a versão atual se outro aparelho salvou antes |
 | DELETE | `/api/state` | Apaga todos os dados da conta (a conta no Authik continua) |
-
 | GET | `/api/history` e `/api/history/:id` | Versões anteriores dos dados (30 dias) |
 | GET | `/api/keys` | Lista as chaves de integração (sem o segredo) |
-| POST | `/api/keys` | Cria uma chave `{ name }`. A resposta traz `key`, o texto da chave, **uma única vez** |
+| POST | `/api/keys` | Cria uma chave `{ name, podeEscrever? }`. A resposta traz `key`, o texto da chave, **uma única vez** |
+| PATCH | `/api/keys/:id` | Liga ou desliga a permissão de escrita da chave: `{ podeEscrever }` |
 | DELETE | `/api/keys/:id` | Revoga uma chave |
 | GET | `/integracao/contas?mes=AAAA-MM` | Contas a pagar do mês, só leitura, com chave de integração (veja abaixo) |
 | GET | `/integracao/mes?mes=AAAA-MM` | O mês inteiro (resumo, despesas, rendas, categorias com limites), só leitura, sem investimentos |
+| GET | `/integracao/categorias` | Categorias válidas para uma despesa |
+| POST, PATCH, DELETE | `/integracao/despesas` e `/integracao/rendas` | Lança, altera e apaga despesas e rendas. Só com a permissão de escrita ligada na chave |
 
 Todas as rotas `/api` exigem `Authorization: Bearer <token do Authik>`. As rotas `/integracao` exigem `Authorization: Bearer <chave de integração>`.
 
-## Integração com o Jota (leitura das contas a pagar)
+## Integração com o Jota
 
-O Jota (assistente de voz, outro projeto) precisa saber quais contas vencem para avisar no briefing do dia. Ele não tem como fazer login como uma pessoa, então usa uma **chave de integração**: um texto longo e aleatório que você cria no site e cola nas configurações do Jota.
+O Jota (assistente de voz, outro projeto) precisa saber quais contas vencem para avisar no briefing do dia e, se você deixar, lançar por voz ("paguei a luz", "nova despesa", "recebi tal valor"). Ele não tem como fazer login como uma pessoa, então usa uma **chave de integração**: um texto longo e aleatório que você cria no site e cola nas configurações do Jota.
 
 ### O que a chave permite
 
-- **Só ler** as contas a pagar (despesas) de um mês e os totais. Nada de rendas, saldo ou investimentos.
-- **Não altera nada**: não marca como paga, não edita, não apaga. As rotas de integração só aceitam leitura (`GET`); qualquer outra coisa responde `405`.
+Toda chave nasce **só de leitura**. Lançar e alterar é uma permissão à parte, que você liga chave a chave.
+
+- **Ler** (toda chave): as despesas, as rendas, o resumo do mês e os gastos por categoria com os limites.
+- **Lançar e alterar** (só com "Pode lançar e alterar despesas e rendas" ligado): criar, alterar e apagar **despesas e rendas**, inclusive marcar como paga ou recebida e agendar. Sem a permissão, qualquer tentativa de escrita responde `403`.
+- **Nunca**, com ou sem a permissão: investimentos (nem ler, nem alterar), saldo inicial, limites por categoria, preparar ou fechar mês, apagar um mês inteiro, mexer nas chaves.
 - Não serve para entrar no site nem para as rotas `/api`.
 - Não funciona a partir de um navegador (página de internet): é só para programas.
 - Vale até você **revogar**. Revogada, para de funcionar na hora.
 
-O FinanceOS **não guarda a chave**, só uma "impressão digital" dela (hash SHA-256). Por isso ela aparece uma única vez, e nem olhando o banco dá para recuperá-la. Quem tiver a chave consegue ler suas contas a pagar: trate como uma senha.
+O FinanceOS **não guarda a chave**, só uma "impressão digital" dela (hash SHA-256). Por isso ela aparece uma única vez, e nem olhando o banco dá para recuperá-la. Quem tiver a chave consegue ler suas despesas e rendas (e alterá-las, se a permissão estiver ligada): trate como uma senha.
 
 ### Criar a chave (passo a passo)
 
 1. Abra o FinanceOS e entre na sua conta.
 2. Vá em **Configurações → Integrações** e clique em **Criar chave**.
-3. Dê um nome para lembrar onde ela é usada (ex.: `Jota`) e confirme.
+3. Dê um nome para lembrar onde ela é usada (ex.: `Jota`). Se quiser que o programa também lance por você, ligue **Pode lançar e alterar despesas e rendas** (vem desligado). Confirme.
 4. A chave aparece na tela (começa com `fos_`). Clique em **Copiar**. **Ela não será mostrada de novo.**
 5. Cole a chave nas configurações do Jota.
 
-Perdeu a chave ou desconfia que alguém viu? Em **Configurações → Integrações**, clique em **Revogar** na chave e crie outra. A lista mostra quando cada chave foi usada pela última vez. Limite: 10 chaves ativas por conta.
+Perdeu a chave ou desconfia que alguém viu? Em **Configurações → Integrações**, clique em **Revogar** na chave e crie outra. A lista mostra quando cada chave foi usada pela última vez e se ela é "Só leitura" ou "Lê e lança"; o interruptor de cada chave liga ou desliga a permissão na hora, sem precisar criar outra. Limite: 10 chaves ativas por conta.
 
 ### Como o programa lê as contas
 
@@ -321,6 +326,80 @@ Ele devolve o resumo do mês, as despesas, as rendas e os gastos por categoria c
 
 Despesas e rendas vêm ordenadas pelo dia (as sem dia, no fim); as categorias, do maior gasto para o menor. Uma categoria com limite e sem gasto aparece com `total: 0`. Todos os campos vêm sempre (os vazios como `null`).
 
+### Lançar e alterar (só com a permissão ligada)
+
+Todos os endereços abaixo usam a mesma chave e o mesmo limite de pedidos. O corpo é JSON (até 10 kB). `mes` (`AAAA-MM`) pode ir no corpo ou em `?mes=`; sem ele vale o mês atual de Brasília.
+
+| Método e endereço | Corpo | Resposta |
+| --- | --- | --- |
+| `GET /integracao/categorias` | | `{ "categorias": [ { "id", "nome" } ] }` (toda chave pode ler) |
+| `POST /integracao/despesas` | `nome` e `valorPrevisto` obrigatórios; opcionais: `diaVencimento`, `formaPagamento`, `categoria`, `tipo`, `paga`, `valorPago`, `agendada` | `201 { "mes", "despesa" }` |
+| `PATCH /integracao/despesas/:id` | qualquer subconjunto dos campos acima (ao menos um) | `200 { "mes", "despesa" }` |
+| `DELETE /integracao/despesas/:id` | | `200 { "mes", "apagada" }` (a despesa como era) |
+| `POST /integracao/rendas` | `nome` e `valorPrevisto` obrigatórios; opcionais: `diaRecebimento`, `recebida`, `valorRecebido` | `201 { "mes", "renda" }` |
+| `PATCH /integracao/rendas/:id` | qualquer subconjunto dos campos acima (ao menos um) | `200 { "mes", "renda" }` |
+| `DELETE /integracao/rendas/:id` | | `200 { "mes", "apagada" }` (a renda como era) |
+
+`despesa`, `renda` e `apagada` vêm no mesmo formato de `despesas[]` e `rendas[]` de `/integracao/mes`. Exemplo:
+
+```
+POST /integracao/despesas
+Authorization: Bearer fos_...
+Content-Type: application/json
+
+{ "nome": "Mercado", "valorPrevisto": 250, "categoria": "mercado", "formaPagamento": "pix", "paga": true }
+```
+
+```json
+{
+  "mes": "2026-11",
+  "despesa": {
+    "id": "0b6f6c1e-5d1a-4c57-9f0e-2a7d3c1b8e44",
+    "nome": "Mercado",
+    "valorPrevisto": 250,
+    "valorPago": 250,
+    "paga": true,
+    "agendada": false,
+    "diaVencimento": null,
+    "vencimento": null,
+    "formaPagamento": "pix",
+    "categoria": "mercado",
+    "parcela": null,
+    "tipo": "esporadico",
+    "situacao": "pago"
+  }
+}
+```
+
+Campos aceitos:
+
+| Campo | Valores | Observação |
+| --- | --- | --- |
+| `nome` | texto de 1 a 200 letras | |
+| `valorPrevisto`, `valorPago`, `valorRecebido` | número em reais, de 0 a 999999999 | arredondado a centavos; texto (`"10"`) não vale |
+| `diaVencimento`, `diaRecebimento` | inteiro de 1 a 31, ou `null` | |
+| `formaPagamento` | `"boleto"`, `"cartao"`, `"pix"` ou `null` | despesa `"fixo"` sem forma fica `"boleto"`, como no site |
+| `categoria` | um id de `/integracao/categorias`, ou `null` | sem o campo, a despesa nasce sem categoria |
+| `tipo` | `"fixo"` ou `"esporadico"` | padrão ao criar: `"esporadico"` |
+| `paga`, `agendada`, `recebida` | `true` ou `false` | |
+
+Regras:
+
+- `paga: true` sem `valorPago` usa o valor previsto (ou o valor pago que já estava, se a despesa já era paga). `paga: false` zera o valor pago. O mesmo vale para `recebida` e `valorRecebido`.
+- `paga: true` desliga `agendada`. Mandar `agendada: true` numa despesa paga é erro.
+- `valorPago` só vale com a despesa paga: mande junto `"paga": true`. `valorPago: 0` quer dizer "use o previsto".
+- Campo desconhecido é erro (`400`), para um engano de nome não passar em branco. O `id` é sempre criado pelo FinanceOS.
+- **Mês que ainda não existe**: criar uma despesa ou renda nele cria o mês (saldo inicial 0), igual a lançar pelo site. "Preparar mês" continua funcionando depois e não repete o que já foi lançado com o mesmo nome. Alterar ou apagar num mês que não existe responde `404`.
+- Apagar o último lançamento de um mês que não tem mais nada (saldo, limites, investimentos) faz o mês sumir, como no site.
+- Numa compra parcelada, alterar ou apagar mexe só na parcela daquele mês. A integração não cria parcelas nem liga "repetir nos próximos meses".
+
+**Segurança dos dados**
+
+- Cada escrita é aplicada no servidor sobre os dados **mais recentes** da conta, com a linha travada no banco: duas escritas ao mesmo tempo não se atropelam.
+- Cada escrita sobe a versão dos dados, como um salvamento do site. Se o site estiver aberto num navegador com a versão antiga, o próximo salvamento dele **não sobrescreve** o que o Jota gravou: a API responde `409` e o site junta as duas versões lançamento por lançamento. Se os dois mexeram no mesmo lançamento, vale o que já está no servidor (o do Jota) e o site avisa.
+- O site aberto só mostra o que o Jota lançou quando você volta para a aba (depois de uns 20 segundos fora) ou recarrega a página.
+- A versão de antes vai para **Versões anteriores** pela mesma regra do site (no máximo uma cópia a cada 6 horas) e **sempre** antes de apagar. Dá para restaurar por 30 dias em Configurações → Versões anteriores.
+
 ### Ordem e erros
 
-As contas vêm ordenadas pelo dia do vencimento (as sem dia, no fim). Um mês sem lançamentos responde `contas: []` e totais zerados. Erros (valem para os dois endereços): `401` chave errada ou revogada, `400` mês inválido, `405` tentativa de escrita, `429` pedidos demais (limite de 60 por minuto; o cabeçalho `Retry-After` diz quanto esperar).
+As contas vêm ordenadas pelo dia do vencimento (as sem dia, no fim). Um mês sem lançamentos responde `contas: []` e totais zerados. Erros (valem para todos os endereços, sempre `{ "error": "..." }`): `401` chave errada ou revogada, `403` escrita com chave só de leitura (ou pedido vindo de navegador), `400` mês ou campo inválido (a mensagem diz qual), `404` lançamento ou endereço que não existe, `405` escrita num endereço só de leitura (`/contas`, `/mes`, `/categorias`), `413` corpo grande demais, `429` pedidos demais (limite de 60 por minuto; o cabeçalho `Retry-After` diz quanto esperar).
