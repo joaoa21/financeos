@@ -13,6 +13,9 @@
 // Chaves de integração (integration_keys): acesso só de leitura para um programa de
 // confiança do dono (veja integration.js). O banco guarda apenas o hash (SHA-256) da
 // chave, nunca a chave; revogar preenche revoked_at e a chave deixa de valer na hora.
+// Cada chave só lê, a não ser que o dono ligue can_write (lançar e alterar despesas e
+// rendas). Essas escritas passam por mutate(): travam a linha da conta, aplicam a mudança
+// sobre a versão mais recente e sobem a versão, como um salvamento do site.
 
 const SNAPSHOT_EVERY = '6 hours';
 const KEEP = '30 days';
@@ -50,6 +53,7 @@ export async function migrate(pool) {
       revoked_at    TIMESTAMPTZ
     );
     CREATE INDEX IF NOT EXISTS integration_keys_user ON integration_keys (user_id, created_at DESC);
+    ALTER TABLE integration_keys ADD COLUMN IF NOT EXISTS can_write BOOLEAN NOT NULL DEFAULT FALSE;
   `);
 }
 
@@ -61,8 +65,9 @@ const keyRow = (row) => ({
   createdAt: iso(row.created_at),
   lastUsedAt: isoOrNull(row.last_used_at),
   revokedAt: isoOrNull(row.revoked_at),
+  podeEscrever: row.can_write === true,
 });
-const KEY_COLUMNS = 'id, name, created_at, last_used_at, revoked_at';
+const KEY_COLUMNS = 'id, name, created_at, last_used_at, revoked_at, can_write';
 
 /** @param {import('pg').Pool} pool */
 export function pgStore(pool) {
@@ -125,13 +130,13 @@ export function pgStore(pool) {
     },
 
     /** Guarda uma chave nova (só o hash). Devolve null se a conta já tem `max` chaves ativas. */
-    async createKey(userId, name, hash, max) {
+    async createKey(userId, name, hash, max, canWrite = false) {
       const { rows } = await pool.query(
-        `INSERT INTO integration_keys (user_id, name, key_hash)
-         SELECT $1, $2, $3
+        `INSERT INTO integration_keys (user_id, name, key_hash, can_write)
+         SELECT $1, $2, $3, $5
          WHERE (SELECT count(*) FROM integration_keys WHERE user_id = $1 AND revoked_at IS NULL) < $4
          RETURNING ${KEY_COLUMNS}`,
-        [userId, name, hash, max],
+        [userId, name, hash, max, canWrite],
       );
       return rows.length ? keyRow(rows[0]) : null;
     },
@@ -154,13 +159,77 @@ export function pgStore(pool) {
       return rowCount > 0;
     },
 
-    /** Confere a chave pelo hash e anota o último uso. Devolve a conta dona, ou null se não existe ou foi revogada. */
+    /** Liga ou desliga a permissão de escrita de uma chave ativa da própria conta. */
+    async setKeyWrite(userId, id, canWrite) {
+      const { rows } = await pool.query(
+        `UPDATE integration_keys SET can_write = $3 WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING ${KEY_COLUMNS}`,
+        [userId, id, canWrite],
+      );
+      return rows.length ? keyRow(rows[0]) : null;
+    },
+
+    /** Confere a chave pelo hash e anota o último uso. Devolve a conta dona e se pode escrever, ou null se não existe ou foi revogada. */
     async useKey(hash) {
       const { rows } = await pool.query(
-        'UPDATE integration_keys SET last_used_at = NOW() WHERE key_hash = $1 AND revoked_at IS NULL RETURNING user_id',
+        'UPDATE integration_keys SET last_used_at = NOW() WHERE key_hash = $1 AND revoked_at IS NULL RETURNING user_id, can_write',
         [hash],
       );
-      return rows.length ? rows[0].user_id : null;
+      return rows.length ? { userId: rows[0].user_id, canWrite: rows[0].can_write === true } : null;
+    },
+
+    /**
+     * Escrita da integração: `change(data)` recebe os dados MAIS RECENTES da conta e devolve
+     * `{ data, result }` (ou lança um erro, e nada é gravado). Tudo numa transação com a
+     * linha travada: um salvamento do site ao mesmo tempo espera e depois recebe 409 (e
+     * junta as duas versões). A versão de antes vai para o histórico pela mesma regra do
+     * site (no máximo a cada 6 horas), ou sempre com `checkpoint`.
+     */
+    async mutate(userId, change, checkpoint = false) {
+      const client = await pool.connect();
+      try {
+        for (let attempt = 0; ; attempt++) {
+          await client.query('BEGIN');
+          const current = await client.query('SELECT data, version FROM user_state WHERE user_id = $1 FOR UPDATE', [userId]);
+          const exists = current.rows.length > 0;
+          const { data, result } = change(exists ? current.rows[0].data : {});
+          const json = JSON.stringify(data);
+          let saved;
+          if (exists) {
+            await client.query(
+              `INSERT INTO user_state_history (user_id, data, version)
+               SELECT $1, $2::jsonb, $3
+               WHERE $2::jsonb <> '{}'::jsonb
+                 AND ($4::boolean OR NOT EXISTS (
+                   SELECT 1 FROM user_state_history
+                   WHERE user_id = $1 AND saved_at > NOW() - INTERVAL '${SNAPSHOT_EVERY}'))`,
+              [userId, JSON.stringify(current.rows[0].data), current.rows[0].version, checkpoint],
+            );
+            saved = await client.query(
+              'UPDATE user_state SET data = $2, version = version + 1, updated_at = NOW() WHERE user_id = $1 RETURNING version, updated_at',
+              [userId, json],
+            );
+          } else {
+            // Conta ainda sem dados: nasce na versão 1, como no primeiro salvamento do site.
+            saved = await client.query(
+              `INSERT INTO user_state (user_id, data, version, updated_at) VALUES ($1, $2, 1, NOW())
+               ON CONFLICT (user_id) DO NOTHING RETURNING version, updated_at`,
+              [userId, json],
+            );
+          }
+          if (saved.rows.length) {
+            await client.query('COMMIT');
+            return { version: saved.rows[0].version, updatedAt: iso(saved.rows[0].updated_at), result };
+          }
+          // O site criou a linha no mesmo instante: tenta de novo, agora em cima dela.
+          await client.query('ROLLBACK');
+          if (attempt >= 2) throw new Error('Não foi possível gravar agora.');
+        }
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
     },
 
     async history(userId) {
@@ -234,7 +303,7 @@ export function memoryStore({ now = () => Date.now() } = {}) {
   let nextId = 1;
   let nextKeyId = 1;
   const stamp = (ms) => (ms == null ? null : new Date(ms).toISOString());
-  const keyView = (k) => ({ id: k.id, name: k.name, createdAt: stamp(k.createdAt), lastUsedAt: stamp(k.lastUsedAt), revokedAt: stamp(k.revokedAt) });
+  const keyView = (k) => ({ id: k.id, name: k.name, createdAt: stamp(k.createdAt), lastUsedAt: stamp(k.lastUsedAt), revokedAt: stamp(k.revokedAt), podeEscrever: k.canWrite });
   const isEmpty = (data) => !Object.keys(data ?? {}).length;
   const snapshot = (userId, row) => {
     if (!isEmpty(row.data)) snaps.push({ id: nextId++, userId, data: structuredClone(row.data), version: row.version, savedAt: now() });
@@ -266,9 +335,9 @@ export function memoryStore({ now = () => Date.now() } = {}) {
       const hadState = rows.delete(userId);
       return hadState || snaps.length !== before || keys.length !== keysBefore;
     },
-    async createKey(userId, name, hash, max) {
+    async createKey(userId, name, hash, max, canWrite = false) {
       if (keys.filter((k) => k.userId === userId && k.revokedAt == null).length >= max) return null;
-      const key = { id: nextKeyId++, userId, name, hash, createdAt: now(), lastUsedAt: null, revokedAt: null };
+      const key = { id: nextKeyId++, userId, name, hash, createdAt: now(), lastUsedAt: null, revokedAt: null, canWrite };
       keys.push(key);
       return keyView(key);
     },
@@ -285,11 +354,25 @@ export function memoryStore({ now = () => Date.now() } = {}) {
       key.revokedAt ??= now();
       return true;
     },
+    async setKeyWrite(userId, id, canWrite) {
+      const key = keys.find((k) => k.userId === userId && k.id === id && k.revokedAt == null);
+      if (!key) return null;
+      key.canWrite = canWrite;
+      return keyView(key);
+    },
     async useKey(hash) {
       const key = keys.find((k) => k.hash === hash && k.revokedAt == null);
       if (!key) return null;
       key.lastUsedAt = now();
-      return key.userId;
+      return { userId: key.userId, canWrite: key.canWrite };
+    },
+    async mutate(userId, change, checkpoint = false) {
+      const current = rows.get(userId);
+      const { data, result } = change(current ? structuredClone(current.data) : {});
+      if (current && (checkpoint || !recent(userId).some((s) => s.savedAt > now() - SNAPSHOT_EVERY_MS))) snapshot(userId, current);
+      const row = { data: structuredClone(data), version: (current?.version ?? 0) + 1, updatedAt: new Date(now()).toISOString() };
+      rows.set(userId, row);
+      return { version: row.version, updatedAt: row.updatedAt, result };
     },
     async history(userId) {
       return recent(userId)

@@ -83,8 +83,9 @@ export async function listHistory(token: Token): Promise<Versao[]> {
 }
 
 /**
- * Chave de integração: deixa um programa de confiança (o assistente Jota) LER as contas
- * a pagar. O servidor guarda só o hash; o texto da chave vem uma única vez, ao criar.
+ * Chave de integração: deixa um programa de confiança (o assistente Jota) LER o mês e,
+ * só com `podeEscrever` ligado, lançar e alterar despesas e rendas. O servidor guarda
+ * só o hash; o texto da chave vem uma única vez, ao criar.
  */
 export interface Chave {
   id: number;
@@ -92,6 +93,8 @@ export interface Chave {
   createdAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
+  /** Pode lançar e alterar despesas e rendas (desligado por padrão). */
+  podeEscrever: boolean;
 }
 
 export async function listKeys(token: Token): Promise<Chave[]> {
@@ -101,10 +104,17 @@ export async function listKeys(token: Token): Promise<Chave[]> {
 }
 
 /** Devolve a chave criada e o texto dela (`key`), que não dá para ver de novo depois. */
-export async function createKey(token: Token, name: string): Promise<Chave & { key: string }> {
-  const response = await request('/api/keys', token, { method: 'POST', body: JSON.stringify({ name }) });
+export async function createKey(token: Token, name: string, podeEscrever = false): Promise<Chave & { key: string }> {
+  const response = await request('/api/keys', token, { method: 'POST', body: JSON.stringify({ name, podeEscrever }) });
   if (!response.ok) throw new Error(await errorMessage(response));
   return (await response.json()) as Chave & { key: string };
+}
+
+/** Liga ou desliga a permissão de lançar e alterar de uma chave. */
+export async function setKeyWrite(token: Token, id: number, podeEscrever: boolean): Promise<Chave> {
+  const response = await request(`/api/keys/${id}`, token, { method: 'PATCH', body: JSON.stringify({ podeEscrever }) });
+  if (!response.ok) throw new Error(await errorMessage(response));
+  return (await response.json()) as Chave;
 }
 
 export async function revokeKey(token: Token, id: number): Promise<void> {

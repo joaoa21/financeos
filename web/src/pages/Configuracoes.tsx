@@ -290,7 +290,7 @@ function VersoesModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** Chaves para um programa de confiança (o assistente Jota) ler as contas a pagar. */
+/** Chaves para um programa de confiança (o assistente Jota) ler o mês e, se permitido, lançar. */
 function Integracoes() {
   const { chaves } = useData();
   const toast = useToast();
@@ -325,6 +325,19 @@ function Integracoes() {
     }
   }
 
+  async function permitir(chave: Chave, podeEscrever: boolean) {
+    setOcupado(true);
+    try {
+      const nova = await chaves.permitirEscrita(chave.id, podeEscrever);
+      setLista((l) => (l ?? []).map((c) => (c.id === nova.id ? nova : c)));
+      toast(podeEscrever ? `"${chave.name}" agora pode lançar e alterar despesas e rendas.` : `"${chave.name}" voltou a ser só de leitura.`);
+    } catch {
+      toast('Não foi possível mudar a permissão agora. Tente de novo.', { tipo: 'erro' });
+    } finally {
+      setOcupado(false);
+    }
+  }
+
   const ativas = lista?.filter((c) => !c.revokedAt) ?? [];
 
   return (
@@ -332,7 +345,7 @@ function Integracoes() {
       <h2>Integrações</h2>
       <div className="ajuste__linha">
         <span className="campo-ajuda">
-          Uma chave deixa um programa seu (como o assistente Jota) <strong>ler</strong> as contas a pagar, sem precisar do seu login. Ela não consegue alterar nem apagar nada, e você pode revogá-la quando quiser.
+          Uma chave deixa um programa seu (como o assistente Jota) <strong>ler</strong> despesas, rendas e o resumo do mês, sem precisar do seu login. Ela só consegue lançar, alterar ou apagar se você ligar essa permissão, e você pode revogá-la quando quiser.
         </span>
         <button type="button" className="btn btn--secundario" onClick={() => setCriando(true)} disabled={!lista}>
           <IconPlus size={16} /> Criar chave
@@ -347,12 +360,21 @@ function Integracoes() {
         !!ativas.length && (
           <ul className="versoes">
             {ativas.map((c) => (
-              <li key={c.id} className="versoes__item">
+              <li key={c.id} className="versoes__item chave">
                 <span className="versoes__texto">
-                  <strong>{c.name}</strong>
+                  <span className="chave__nome">
+                    <strong>{c.name}</strong>
+                    <span className={`selo${c.podeEscrever ? ' selo--hoje' : ''}`}>{c.podeEscrever ? 'Lê e lança' : 'Só leitura'}</span>
+                  </span>
                   <span className="campo-ajuda">
                     Criada {quando(c.createdAt).toLowerCase()} · {c.lastUsedAt ? `último uso ${quando(c.lastUsedAt).toLowerCase()}` : 'nunca usada'}
                   </span>
+                  <Switch
+                    checked={c.podeEscrever}
+                    onChange={(ligado) => void permitir(c, ligado)}
+                    disabled={ocupado}
+                    label="Pode lançar e alterar despesas e rendas"
+                  />
                 </span>
                 {escolhida === c.id ? (
                   <span className="versoes__acoes">
@@ -383,6 +405,7 @@ function CriarChaveModal({ onClose, onCriada }: { onClose: () => void; onCriada:
   const { chaves } = useData();
   const toast = useToast();
   const [nome, setNome] = useState('Jota');
+  const [podeEscrever, setPodeEscrever] = useState(false);
   const [ocupado, setOcupado] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
   const [segredo, setSegredo] = useState<string | null>(null);
@@ -393,7 +416,7 @@ function CriarChaveModal({ onClose, onCriada }: { onClose: () => void; onCriada:
     setOcupado(true);
     setErro(null);
     try {
-      const { key, ...chave } = await chaves.criar(nome.trim());
+      const { key, ...chave } = await chaves.criar(nome.trim(), podeEscrever);
       onCriada(chave);
       setSegredo(key);
     } catch (err) {
@@ -432,7 +455,7 @@ function CriarChaveModal({ onClose, onCriada }: { onClose: () => void; onCriada:
             </button>
           </div>
           <p className="campo-ajuda">
-            Cole a chave no programa que vai usá-la (no Jota, nas configurações dele). O FinanceOS não guarda o texto da chave: se você perder, é só revogar esta e criar outra. Não compartilhe com ninguém: quem tiver a chave consegue ler suas contas a pagar.
+            Cole a chave no programa que vai usá-la (no Jota, nas configurações dele). O FinanceOS não guarda o texto da chave: se você perder, é só revogar esta e criar outra. Não compartilhe com ninguém: quem tiver a chave consegue ler suas despesas e rendas{podeEscrever ? ', e também lançar, alterar e apagar' : ''}.
           </p>
         </div>
       </Modal>
@@ -442,7 +465,7 @@ function CriarChaveModal({ onClose, onCriada }: { onClose: () => void; onCriada:
   return (
     <Modal
       title="Criar chave de integração"
-      subtitle="Só leitura das contas a pagar."
+      subtitle="Para um programa seu, como o Jota."
       onClose={onClose}
       onSubmit={() => void criar()}
       footer={
@@ -459,6 +482,12 @@ function CriarChaveModal({ onClose, onCriada }: { onClose: () => void; onCriada:
       <Field label="Nome" hint="Para você lembrar onde ela é usada (ex.: Jota)." error={erro}>
         {(id) => <input id={id} className="campo" autoComplete="off" maxLength={60} value={nome} aria-invalid={!!erro || undefined} onChange={(e) => setNome(e.target.value)} />}
       </Field>
+      <Switch
+        checked={podeEscrever}
+        onChange={setPodeEscrever}
+        label="Pode lançar e alterar despesas e rendas"
+        hint="Desligado, a chave só lê. Ligado, o programa também cria, altera e apaga despesas e rendas (nunca investimentos, saldo ou limites). Dá para mudar depois."
+      />
     </Modal>
   );
 }

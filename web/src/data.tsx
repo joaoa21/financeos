@@ -1,5 +1,5 @@
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { type Chave, ConflictError, createKey, deleteState, listHistory, listKeys, loadHistory, loadState, OfflineError, revokeKey, saveState, type Token, UnauthorizedError, type Versao } from './api.ts';
+import { type Chave, ConflictError, createKey, deleteState, listHistory, listKeys, loadHistory, loadState, OfflineError, revokeKey, saveState, setKeyWrite, type Token, UnauthorizedError, type Versao } from './api.ts';
 import { merge3 } from './model/merge.ts';
 import { isEmptyMonth, migrate } from './model/migrate.ts';
 import type { Estado } from './model/types.ts';
@@ -23,10 +23,11 @@ interface DataContextValue {
   versoes: () => Promise<Versao[]>;
   /** Volta para uma versão anterior. Devolve o estado de antes (para desfazer). */
   restaurar: (id: number) => Promise<Estado>;
-  /** Chaves de integração (leitura das contas por um programa de confiança, como o Jota). */
+  /** Chaves de integração (um programa de confiança, como o Jota, lê e, se permitido, lança). */
   chaves: {
     listar: () => Promise<Chave[]>;
-    criar: (nome: string) => Promise<Chave & { key: string }>;
+    criar: (nome: string, podeEscrever: boolean) => Promise<Chave & { key: string }>;
+    permitirEscrita: (id: number, podeEscrever: boolean) => Promise<Chave>;
     revogar: (id: number) => Promise<void>;
   };
   /** Apaga todos os dados da conta no servidor. */
@@ -258,7 +259,8 @@ export function DataProvider(props: {
   const chaves = useMemo(
     () => ({
       listar: () => listKeys(token),
-      criar: (nome: string) => createKey(token, nome),
+      criar: (nome: string, podeEscrever: boolean) => createKey(token, nome, podeEscrever),
+      permitirEscrita: (id: number, podeEscrever: boolean) => setKeyWrite(token, id, podeEscrever),
       revogar: (id: number) => revokeKey(token, id),
     }),
     [token],
