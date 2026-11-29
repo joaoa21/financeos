@@ -1,6 +1,6 @@
 import express from 'express';
 import { bearerToken } from './auth.js';
-import { contasDoMes, currentMonth, hashOfBearer, isMonthKey, MAX_KEY_NAME, MAX_KEYS, newIntegrationKey } from './integration.js';
+import { contasDoMes, currentMonth, hashOfBearer, isMonthKey, MAX_KEY_NAME, MAX_KEYS, mesCompleto, newIntegrationKey } from './integration.js';
 import { invalidState } from './validate.js';
 
 // Rotas da API. Recebe as peças prontas (banco, verificador de login, endereços
@@ -57,6 +57,14 @@ export function createApp({ store, verify, origins, trustProxy = false, log = co
     if (!isMonthKey(mes)) return res.status(400).json({ error: 'Parâmetro "mes" inválido: use AAAA-MM (ex.: 2026-11).' });
     const row = await store.get(req.userId);
     res.json({ mes, atualizadoEm: row?.updatedAt ?? null, ...contasDoMes(row?.data, mes) });
+  });
+
+  // O mês inteiro (resumo, despesas, rendas e categorias com limites), sem dados de investimento.
+  app.get('/integracao/mes', async (req, res) => {
+    const mes = req.query.mes === undefined ? currentMonth(now()) : req.query.mes;
+    if (!isMonthKey(mes)) return res.status(400).json({ error: 'Parâmetro "mes" inválido: use AAAA-MM (ex.: 2026-11).' });
+    const row = await store.get(req.userId);
+    res.json({ mes, atualizadoEm: row?.updatedAt ?? null, ...mesCompleto(row?.data, mes, now()) });
   });
 
   app.use('/integracao', (req, res) => res.status(404).json({ error: 'Rota não encontrada' }));

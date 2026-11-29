@@ -89,6 +89,158 @@ function conta(raw, key) {
   };
 }
 
+/** Hoje ("AAAA-MM-DD") no horário de Brasília. */
+export function today(now = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now).slice(0, 10);
+}
+
+/** Nomes das categorias (cópia de web/src/model/categorias.ts: ao mudar lá, mude aqui). */
+const CATEGORIAS = {
+  moradia: 'Moradia',
+  contas: 'Contas da casa',
+  mercado: 'Mercado',
+  alimentacao: 'Restaurantes e delivery',
+  transporte: 'Transporte',
+  saude: 'Saúde',
+  educacao: 'Educação',
+  trabalho: 'Ferramentas de trabalho',
+  assinaturas: 'Assinaturas',
+  lazer: 'Lazer e viagens',
+  compras: 'Compras',
+  cuidados: 'Cuidados pessoais',
+  pets: 'Pets',
+  impostos: 'Impostos e taxas',
+  dividas: 'Dívidas e empréstimos',
+  outros: 'Outros',
+};
+
+const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const objects = (v) => (Array.isArray(v) ? v.filter(isObject) : []);
+const byDay = (a, b) => (a ?? 99) - (b ?? 99);
+const dateInMonth = (dia, key) => (dia === null ? null : `${key}-${String(Math.min(dia, daysInMonth(key))).padStart(2, '0')}`);
+
+/**
+ * Situação vista de hoje (mesma regra de situacao() em web/src/model/calc.ts):
+ * "pago" (ou recebida), "agendado", "atrasado", "hoje" ou "pendente".
+ */
+function situacao({ feito, agendado, dia }, key, hoje) {
+  if (feito) return 'pago';
+  if (agendado) return 'agendado';
+  const atual = hoje.slice(0, 7);
+  if (key < atual) return 'atrasado';
+  if (key > atual || dia === null) return 'pendente';
+  const data = dateInMonth(dia, key);
+  return data < hoje ? 'atrasado' : data === hoje ? 'hoje' : 'pendente';
+}
+
+function renda(raw, key, hoje) {
+  const valorPrevisto = Math.max(0, num(raw.planejado));
+  const realizado = Math.max(0, num(raw.realizado));
+  const recebida = typeof raw.recebido === 'boolean' ? raw.recebido : realizado > 0;
+  const diaRecebimento = day(raw.data);
+  return {
+    id: typeof raw.id === 'string' ? raw.id : String(raw.id ?? ''),
+    nome: typeof raw.nome === 'string' && raw.nome ? raw.nome : 'Sem nome',
+    valorPrevisto: cents(valorPrevisto),
+    valorRecebido: cents(recebida ? (realizado > 0 ? realizado : valorPrevisto) : 0),
+    recebida,
+    diaRecebimento,
+    data: dateInMonth(diaRecebimento, key),
+    situacao: situacao({ feito: recebida, agendado: false, dia: diaRecebimento }, key, hoje),
+  };
+}
+
+/** Aporte que sai do dinheiro do mês? (mesmas regras de aporte() no migrate.ts, inclusive dados antigos) */
+function aporteDaConta(raw) {
+  const valor = Math.max(0, num(raw.valor));
+  if (raw.origem === 'conta' || raw.origem === 'externo') return { valor, conta: raw.origem === 'conta', feito: raw.status !== 'previsto' };
+  const previsto = raw.previsto === true;
+  if (raw.impacto === 'realizado' || raw.impacto === 'confirmado') return { valor, conta: true, feito: !previsto };
+  if (raw.impacto === 'planejado') return { valor, conta: true, feito: false };
+  return { valor, conta: previsto, feito: !previsto };
+}
+
+/** Limites por categoria que valem no mês: os dele ou os do mês anterior mais recente que tenha. */
+function limitesDoMes(data, key) {
+  const tem = (k) => isObject(data[k]) && isObject(data[k].orcamentos);
+  const de = tem(key) ? key : Object.keys(data).filter((k) => isMonthKey(k) && k < key && tem(k)).sort().pop();
+  const limites = new Map();
+  if (de) for (const [id, valor] of Object.entries(data[de].orcamentos)) if (id in CATEGORIAS && num(valor) > 0) limites.set(id, num(valor));
+  return limites;
+}
+
+/**
+ * O mês inteiro para a integração: resumo (as mesmas contas da Visão geral), despesas,
+ * rendas e gastos por categoria com os limites. Os aportes de investimento que saem da
+ * conta entram no resumo, mas nenhum dado de investimento é devolvido.
+ */
+export function mesCompleto(data, key, now = new Date()) {
+  const estado = isObject(data) ? data : {};
+  const month = isObject(estado[key]) ? estado[key] : null;
+  const hoje = today(now);
+  const sum = (items, value) => items.reduce((total, item) => total + value(item), 0);
+
+  const despesas = objects(month?.despesas)
+    .map((raw) => {
+      const c = conta(raw, key);
+      return { ...c, tipo: raw.tipo === 'esporadico' ? 'esporadico' : 'fixo', situacao: situacao({ feito: c.paga, agendado: c.agendada, dia: c.diaVencimento }, key, hoje) };
+    })
+    .sort((a, b) => byDay(a.diaVencimento, b.diaVencimento));
+  const rendas = objects(month?.rendas)
+    .map((raw) => renda(raw, key, hoje))
+    .sort((a, b) => byDay(a.diaRecebimento, b.diaRecebimento));
+  const aportes = objects(month?.investimentos)
+    .flatMap((inv) => objects(inv.aportes))
+    .map(aporteDaConta)
+    .filter((a) => a.conta);
+
+  const peso = (d) => (d.paga ? d.valorPago : d.valorPrevisto);
+  const saldoInicial = num(month?.saldoInicial);
+  const rendaPrevista = sum(rendas, (r) => (r.recebida ? r.valorRecebido : r.valorPrevisto));
+  const rendaRecebida = sum(rendas, (r) => r.valorRecebido);
+  const despesaPrevista = sum(despesas, peso);
+  const despesaPaga = sum(despesas, (d) => d.valorPago);
+  const agendado = sum(despesas, (d) => (d.agendada ? d.valorPrevisto : 0));
+  const aportesConta = sum(aportes, (a) => a.valor);
+  const aportesFeitos = sum(aportes, (a) => (a.feito ? a.valor : 0));
+
+  // Gastos por categoria (categoria desconhecida ou vazia = "Sem categoria"), com os limites do mês.
+  const gastos = new Map();
+  for (const d of despesas) {
+    const id = d.categoria !== null && d.categoria in CATEGORIAS ? d.categoria : null;
+    gastos.set(id, (gastos.get(id) ?? 0) + peso(d));
+  }
+  const limites = month ? limitesDoMes(estado, key) : new Map();
+  for (const id of limites.keys()) if (!gastos.has(id)) gastos.set(id, 0);
+  const categorias = [...gastos]
+    .filter(([id, total]) => total > 0 || limites.has(id))
+    .map(([id, total]) => {
+      const limite = limites.get(id) ?? null;
+      return { id, nome: id === null ? 'Sem categoria' : CATEGORIAS[id], total: cents(total), limite: limite === null ? null : cents(limite), usado: limite === null ? null : Math.round((total / limite) * 10000) / 10000 };
+    })
+    .sort((a, b) => b.total - a.total);
+
+  return {
+    preparado: month !== null,
+    resumo: {
+      saldoInicial: cents(saldoInicial),
+      naConta: cents(saldoInicial + rendaRecebida - despesaPaga - agendado - aportesFeitos),
+      sobraPrevista: cents(saldoInicial + rendaPrevista - despesaPrevista - aportesConta),
+      economia: rendaPrevista > 0 ? Math.round(((rendaPrevista - despesaPrevista) / rendaPrevista) * 10000) / 10000 : null,
+      rendaPrevista: cents(rendaPrevista),
+      rendaRecebida: cents(rendaRecebida),
+      aReceber: cents(rendaPrevista - rendaRecebida),
+      despesaPrevista: cents(despesaPrevista),
+      despesaPaga: cents(despesaPaga),
+      agendado: cents(agendado),
+      aPagar: cents(despesaPrevista - despesaPaga - agendado),
+    },
+    despesas,
+    rendas,
+    categorias,
+  };
+}
+
 /** Contas a pagar de um mês e os totais, com as mesmas contas da Visão geral do site. */
 export function contasDoMes(data, key) {
   const month = data && typeof data === 'object' ? data[key] : null;
