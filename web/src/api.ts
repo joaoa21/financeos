@@ -82,6 +82,36 @@ export async function listHistory(token: Token): Promise<Versao[]> {
   return ((await response.json()) as { versions: Versao[] }).versions;
 }
 
+/**
+ * Chave de integração: deixa um programa de confiança (o assistente Jota) LER as contas
+ * a pagar. O servidor guarda só o hash; o texto da chave vem uma única vez, ao criar.
+ */
+export interface Chave {
+  id: number;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export async function listKeys(token: Token): Promise<Chave[]> {
+  const response = await request('/api/keys', token);
+  if (!response.ok) throw new Error(await errorMessage(response));
+  return ((await response.json()) as { keys: Chave[] }).keys;
+}
+
+/** Devolve a chave criada e o texto dela (`key`), que não dá para ver de novo depois. */
+export async function createKey(token: Token, name: string): Promise<Chave & { key: string }> {
+  const response = await request('/api/keys', token, { method: 'POST', body: JSON.stringify({ name }) });
+  if (!response.ok) throw new Error(await errorMessage(response));
+  return (await response.json()) as Chave & { key: string };
+}
+
+export async function revokeKey(token: Token, id: number): Promise<void> {
+  const response = await request(`/api/keys/${id}`, token, { method: 'DELETE' });
+  if (!response.ok) throw new Error(await errorMessage(response));
+}
+
 export async function loadHistory(token: Token, id: number): Promise<unknown> {
   const response = await request(`/api/history/${id}`, token);
   if (!response.ok) throw new Error(await errorMessage(response));

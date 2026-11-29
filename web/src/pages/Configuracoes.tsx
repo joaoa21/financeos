@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Versao } from '../api.ts';
+import { type Chave, OfflineError, UnauthorizedError, type Versao } from '../api.ts';
 import { exportarCsvMes, exportarJson, lerJson } from '../arquivos.ts';
-import { Segmented, Switch } from '../components/Form.tsx';
-import { IconDownload, IconHistory, IconLogout, IconTrash, IconUpload } from '../components/Icons.tsx';
+import { Field, Segmented, Switch } from '../components/Form.tsx';
+import { IconCopy, IconDownload, IconHistory, IconLogout, IconPlus, IconTrash, IconUpload } from '../components/Icons.tsx';
 import { Modal } from '../components/Modal.tsx';
 import { useToast } from '../components/Toast.tsx';
 import { useData } from '../data.tsx';
@@ -106,6 +106,8 @@ export function Configuracoes({ user, onLogout }: { user: { name: string; email:
           </button>
         </div>
       </section>
+
+      <Integracoes />
 
       <section className="cartao ajuste ajuste--perigo">
         <h2>Zona de perigo</h2>
@@ -284,6 +286,179 @@ function VersoesModal({ onClose }: { onClose: () => void }) {
         </ul>
       )}
       {!!lista?.length && <p className="campo-ajuda">Restaurar troca todos os seus dados pelos daquela versão. A versão atual também fica guardada, e dá para desfazer logo depois.</p>}
+    </Modal>
+  );
+}
+
+/** Chaves para um programa de confiança (o assistente Jota) ler as contas a pagar. */
+function Integracoes() {
+  const { chaves } = useData();
+  const toast = useToast();
+  const [lista, setLista] = useState<Chave[] | null>(null);
+  const [erro, setErro] = useState(false);
+  const [criando, setCriando] = useState(false);
+  const [escolhida, setEscolhida] = useState<number | null>(null);
+  const [ocupado, setOcupado] = useState(false);
+
+  useEffect(() => {
+    let vivo = true;
+    chaves
+      .listar()
+      .then((l) => vivo && setLista(l))
+      .catch(() => vivo && setErro(true));
+    return () => {
+      vivo = false;
+    };
+  }, [chaves]);
+
+  async function revogar(chave: Chave) {
+    setOcupado(true);
+    try {
+      await chaves.revogar(chave.id);
+      setLista((l) => (l ?? []).filter((c) => c.id !== chave.id));
+      toast(`Chave "${chave.name}" revogada. Ela já não funciona mais.`);
+    } catch {
+      toast('Não foi possível revogar agora. Tente de novo.', { tipo: 'erro' });
+    } finally {
+      setOcupado(false);
+      setEscolhida(null);
+    }
+  }
+
+  const ativas = lista?.filter((c) => !c.revokedAt) ?? [];
+
+  return (
+    <section className="cartao ajuste">
+      <h2>Integrações</h2>
+      <div className="ajuste__linha">
+        <span className="campo-ajuda">
+          Uma chave deixa um programa seu (como o assistente Jota) <strong>ler</strong> as contas a pagar, sem precisar do seu login. Ela não consegue alterar nem apagar nada, e você pode revogá-la quando quiser.
+        </span>
+        <button type="button" className="btn btn--secundario" onClick={() => setCriando(true)} disabled={!lista}>
+          <IconPlus size={16} /> Criar chave
+        </button>
+      </div>
+
+      {erro ? (
+        <p className="campo-ajuda">Não conseguimos buscar as chaves. Confira sua internet e recarregue a página.</p>
+      ) : !lista ? (
+        <p className="campo-ajuda" aria-busy="true">Buscando chaves…</p>
+      ) : (
+        !!ativas.length && (
+          <ul className="versoes">
+            {ativas.map((c) => (
+              <li key={c.id} className="versoes__item">
+                <span className="versoes__texto">
+                  <strong>{c.name}</strong>
+                  <span className="campo-ajuda">
+                    Criada {quando(c.createdAt).toLowerCase()} · {c.lastUsedAt ? `último uso ${quando(c.lastUsedAt).toLowerCase()}` : 'nunca usada'}
+                  </span>
+                </span>
+                {escolhida === c.id ? (
+                  <span className="versoes__acoes">
+                    <button type="button" className="btn btn--fantasma btn--pequeno" onClick={() => setEscolhida(null)} disabled={ocupado}>
+                      Cancelar
+                    </button>
+                    <button type="button" className="btn btn--perigo btn--pequeno" onClick={() => void revogar(c)} disabled={ocupado}>
+                      {ocupado ? 'Revogando…' : 'Sim, revogar'}
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" className="btn btn--secundario btn--pequeno" onClick={() => setEscolhida(c.id)} disabled={ocupado}>
+                    Revogar
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )
+      )}
+
+      {criando && <CriarChaveModal onClose={() => setCriando(false)} onCriada={(c) => setLista((l) => [c, ...(l ?? [])])} />}
+    </section>
+  );
+}
+
+function CriarChaveModal({ onClose, onCriada }: { onClose: () => void; onCriada: (chave: Chave) => void }) {
+  const { chaves } = useData();
+  const toast = useToast();
+  const [nome, setNome] = useState('Jota');
+  const [ocupado, setOcupado] = useState(false);
+  const [erro, setErro] = useState<string | null>(null);
+  const [segredo, setSegredo] = useState<string | null>(null);
+
+  async function criar() {
+    if (ocupado) return;
+    if (!nome.trim()) return setErro('Dê um nome para lembrar onde a chave é usada.');
+    setOcupado(true);
+    setErro(null);
+    try {
+      const { key, ...chave } = await chaves.criar(nome.trim());
+      onCriada(chave);
+      setSegredo(key);
+    } catch (err) {
+      setErro(err instanceof OfflineError || err instanceof UnauthorizedError ? 'Não foi possível criar agora. Tente de novo.' : (err as Error).message);
+    } finally {
+      setOcupado(false);
+    }
+  }
+
+  async function copiar() {
+    try {
+      await navigator.clipboard.writeText(segredo!);
+      toast('Chave copiada.');
+    } catch {
+      toast('Não deu para copiar sozinho: selecione a chave e copie com Ctrl+C.', { tipo: 'erro' });
+    }
+  }
+
+  if (segredo) {
+    return (
+      <Modal
+        title="Copie a chave agora"
+        subtitle="Ela não será mostrada de novo."
+        onClose={onClose}
+        footer={
+          <button type="button" className="btn" onClick={onClose}>
+            Já copiei
+          </button>
+        }
+      >
+        <div className="texto-modal">
+          <div className="chave-segredo">
+            <input className="campo" readOnly value={segredo} aria-label="Chave de integração" onFocus={(e) => e.target.select()} />
+            <button type="button" className="btn btn--secundario" onClick={() => void copiar()} data-autofocus>
+              <IconCopy size={16} /> Copiar
+            </button>
+          </div>
+          <p className="campo-ajuda">
+            Cole a chave no programa que vai usá-la (no Jota, nas configurações dele). O FinanceOS não guarda o texto da chave: se você perder, é só revogar esta e criar outra. Não compartilhe com ninguém: quem tiver a chave consegue ler suas contas a pagar.
+          </p>
+        </div>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal
+      title="Criar chave de integração"
+      subtitle="Só leitura das contas a pagar."
+      onClose={onClose}
+      onSubmit={() => void criar()}
+      footer={
+        <>
+          <button type="button" className="btn btn--secundario" onClick={onClose}>
+            Cancelar
+          </button>
+          <button type="submit" className="btn" disabled={ocupado}>
+            {ocupado ? 'Criando…' : 'Criar chave'}
+          </button>
+        </>
+      }
+    >
+      <Field label="Nome" hint="Para você lembrar onde ela é usada (ex.: Jota)." error={erro}>
+        {(id) => <input id={id} className="campo" autoComplete="off" maxLength={60} value={nome} aria-invalid={!!erro || undefined} onChange={(e) => setNome(e.target.value)} />}
+      </Field>
     </Modal>
   );
 }

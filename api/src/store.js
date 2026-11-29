@@ -9,12 +9,17 @@
 // quando o site pede um "ponto de restauração" antes de algo grande, como importar
 // um arquivo ou limpar um mês). Também antes de "Apagar todos os dados". Cada cópia
 // fica 30 dias e some sozinha depois.
+//
+// Chaves de integração (integration_keys): acesso só de leitura para um programa de
+// confiança do dono (veja integration.js). O banco guarda apenas o hash (SHA-256) da
+// chave, nunca a chave; revogar preenche revoked_at e a chave deixa de valer na hora.
 
 const SNAPSHOT_EVERY = '6 hours';
 const KEEP = '30 days';
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const SNAPSHOT_EVERY_MS = 6 * 60 * 60 * 1000;
 const HISTORY_LIMIT = 60;
+const KEYS_LIMIT = 50;
 
 /** Cria as tabelas (ou acrescenta as colunas novas) ao ligar a API. */
 export async function migrate(pool) {
@@ -35,10 +40,29 @@ export async function migrate(pool) {
       saved_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS user_state_history_user ON user_state_history (user_id, saved_at DESC);
+    CREATE TABLE IF NOT EXISTS integration_keys (
+      id            SERIAL PRIMARY KEY,
+      user_id       TEXT NOT NULL,
+      name          TEXT NOT NULL,
+      key_hash      TEXT NOT NULL UNIQUE,
+      created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_used_at  TIMESTAMPTZ,
+      revoked_at    TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS integration_keys_user ON integration_keys (user_id, created_at DESC);
   `);
 }
 
 const iso = (value) => new Date(value).toISOString();
+const isoOrNull = (value) => (value == null ? null : iso(value));
+const keyRow = (row) => ({
+  id: row.id,
+  name: row.name,
+  createdAt: iso(row.created_at),
+  lastUsedAt: isoOrNull(row.last_used_at),
+  revokedAt: isoOrNull(row.revoked_at),
+});
+const KEY_COLUMNS = 'id, name, created_at, last_used_at, revoked_at';
 
 /** @param {import('pg').Pool} pool */
 export function pgStore(pool) {
@@ -96,7 +120,47 @@ export function pgStore(pool) {
     async purge(userId) {
       const state = await pool.query('DELETE FROM user_state WHERE user_id = $1', [userId]);
       const history = await pool.query('DELETE FROM user_state_history WHERE user_id = $1', [userId]);
-      return state.rowCount + history.rowCount > 0;
+      const keys = await pool.query('DELETE FROM integration_keys WHERE user_id = $1', [userId]);
+      return state.rowCount + history.rowCount + keys.rowCount > 0;
+    },
+
+    /** Guarda uma chave nova (só o hash). Devolve null se a conta já tem `max` chaves ativas. */
+    async createKey(userId, name, hash, max) {
+      const { rows } = await pool.query(
+        `INSERT INTO integration_keys (user_id, name, key_hash)
+         SELECT $1, $2, $3
+         WHERE (SELECT count(*) FROM integration_keys WHERE user_id = $1 AND revoked_at IS NULL) < $4
+         RETURNING ${KEY_COLUMNS}`,
+        [userId, name, hash, max],
+      );
+      return rows.length ? keyRow(rows[0]) : null;
+    },
+
+    async listKeys(userId) {
+      const { rows } = await pool.query(
+        `SELECT ${KEY_COLUMNS} FROM integration_keys WHERE user_id = $1
+         ORDER BY (revoked_at IS NOT NULL), created_at DESC, id DESC LIMIT ${KEYS_LIMIT}`,
+        [userId],
+      );
+      return rows.map(keyRow);
+    },
+
+    /** Revoga a chave (só da própria conta). Revogar de novo não muda nada. */
+    async revokeKey(userId, id) {
+      const { rowCount } = await pool.query(
+        'UPDATE integration_keys SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND id = $2',
+        [userId, id],
+      );
+      return rowCount > 0;
+    },
+
+    /** Confere a chave pelo hash e anota o último uso. Devolve a conta dona, ou null se não existe ou foi revogada. */
+    async useKey(hash) {
+      const { rows } = await pool.query(
+        'UPDATE integration_keys SET last_used_at = NOW() WHERE key_hash = $1 AND revoked_at IS NULL RETURNING user_id',
+        [hash],
+      );
+      return rows.length ? rows[0].user_id : null;
     },
 
     async history(userId) {
@@ -150,6 +214,7 @@ export function pgStore(pool) {
         );
         if (!rowCount) throw new Error('Conta de origem não encontrada. Nada foi alterado.');
         await client.query('UPDATE user_state_history SET user_id = $2 WHERE user_id = $1', [fromUserId, toUserId]);
+        await client.query('UPDATE integration_keys SET user_id = $2 WHERE user_id = $1', [fromUserId, toUserId]);
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');
@@ -165,7 +230,11 @@ export function pgStore(pool) {
 export function memoryStore({ now = () => Date.now() } = {}) {
   const rows = new Map();
   const snaps = [];
+  const keys = [];
   let nextId = 1;
+  let nextKeyId = 1;
+  const stamp = (ms) => (ms == null ? null : new Date(ms).toISOString());
+  const keyView = (k) => ({ id: k.id, name: k.name, createdAt: stamp(k.createdAt), lastUsedAt: stamp(k.lastUsedAt), revokedAt: stamp(k.revokedAt) });
   const isEmpty = (data) => !Object.keys(data ?? {}).length;
   const snapshot = (userId, row) => {
     if (!isEmpty(row.data)) snaps.push({ id: nextId++, userId, data: structuredClone(row.data), version: row.version, savedAt: now() });
@@ -192,7 +261,35 @@ export function memoryStore({ now = () => Date.now() } = {}) {
     async purge(userId) {
       const before = snaps.length;
       for (let i = snaps.length - 1; i >= 0; i--) if (snaps[i].userId === userId) snaps.splice(i, 1);
-      return rows.delete(userId) || snaps.length !== before;
+      const keysBefore = keys.length;
+      for (let i = keys.length - 1; i >= 0; i--) if (keys[i].userId === userId) keys.splice(i, 1);
+      const hadState = rows.delete(userId);
+      return hadState || snaps.length !== before || keys.length !== keysBefore;
+    },
+    async createKey(userId, name, hash, max) {
+      if (keys.filter((k) => k.userId === userId && k.revokedAt == null).length >= max) return null;
+      const key = { id: nextKeyId++, userId, name, hash, createdAt: now(), lastUsedAt: null, revokedAt: null };
+      keys.push(key);
+      return keyView(key);
+    },
+    async listKeys(userId) {
+      return keys
+        .filter((k) => k.userId === userId)
+        .sort((a, b) => (a.revokedAt != null) - (b.revokedAt != null) || b.createdAt - a.createdAt || b.id - a.id)
+        .slice(0, KEYS_LIMIT)
+        .map(keyView);
+    },
+    async revokeKey(userId, id) {
+      const key = keys.find((k) => k.userId === userId && k.id === id);
+      if (!key) return false;
+      key.revokedAt ??= now();
+      return true;
+    },
+    async useKey(hash) {
+      const key = keys.find((k) => k.hash === hash && k.revokedAt == null);
+      if (!key) return null;
+      key.lastUsedAt = now();
+      return key.userId;
     },
     async history(userId) {
       return recent(userId)

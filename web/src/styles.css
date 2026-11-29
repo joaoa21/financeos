@@ -933,6 +933,8 @@ path.serie-despesa { fill: var(--serie-despesa); }
 .versoes__item:last-child { border-bottom: 0; }
 .versoes__texto { display: flex; flex-direction: column; gap: 2px; }
 .versoes__acoes { display: flex; gap: 6px; }
+.chave-segredo { display: flex; gap: 8px; }
+.chave-segredo .campo { flex: 1; min-width: 0; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .8125rem; }
 
 /* ---------- Telas menores ---------- */
 
